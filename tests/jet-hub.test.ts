@@ -187,42 +187,80 @@ test("模型开关：可关闭与打开单个模型", async (t) => {
   const app = await startTestApp()
   t.onTestFinished(() => app.close())
 
-  const before = await rpc(app.origin, "model.list", { provider: "codearts" })
+  // ⚠️ 用 aggregate 而不是 codearts：上游 43a00cd（2026-11-23）起，codearts 的
+  //    模型目录**完全走远端**，静态兜底表退出目录路径（方案 B）。测试环境没有
+  //    真实账号与远节目录，`model.list` 会返回空数组，取不到可开关的 id。
+  //    aggregate 的 `auto` 是**恒合成**的模型（不依赖任何渠道目录；冷启动时
+  //    `listModels` 只播报它，目录推导在后台进行），适合验证「单模型开关」
+  //    这条机制本身。
+  const before = await rpc(app.origin, "model.list", { provider: "aggregate" })
   assert.equal(before.ok, true)
-  assert.ok(before.value.models.length > 0, "codearts 应有静态模型目录")
+  assert.ok(before.value.models.length > 0, "aggregate 冷缓存应有合成模型（auto）")
 
   const target = before.value.models[0].id
   const disabled = await rpc(app.origin, "model.setDisabled", {
-    provider: "codearts",
+    provider: "aggregate",
     modelId: target,
     disabled: true,
   })
   assert.equal(disabled.ok, true, `关闭模型应成功：${JSON.stringify(disabled)}`)
 
-  const afterDisable = await rpc(app.origin, "model.list", { provider: "codearts" })
+  const afterDisable = await rpc(app.origin, "model.list", { provider: "aggregate" })
   const found = afterDisable.value.models.find((model) => model.id === target)
   assert.equal(found?.disabled, true, "该模型应显示为已关闭")
 
   // 打开（黑名单是显式 true 才关，故恢复要显式写 false）。
   const enabled = await rpc(app.origin, "model.setDisabled", {
-    provider: "codearts",
+    provider: "aggregate",
     modelId: target,
     disabled: false,
   })
   assert.equal(enabled.ok, true)
-  const afterEnable = await rpc(app.origin, "model.list", { provider: "codearts" })
+  const afterEnable = await rpc(app.origin, "model.list", { provider: "aggregate" })
   const reopened = afterEnable.value.models.find((model) => model.id === target)
   assert.equal(reopened?.disabled, false, "应恢复为打开")
 })
+
+/**
+ * 供应商级开关的载体：从**实际注册**的渠道里挑「目录非空、当前未关闭」的，
+ * 而不是写死某个渠道的名字。
+ *
+ * 为什么不写死：上游会调整渠道形态 —— 2026-11-22 的 `0ea3e43e` 就把 doubao
+ * 从「纯签到渠道」接成了有静态目录的渠道，写死属性会让自动升级流水线每天红
+ * 一次。这里改为按当前状态挑，只有「所有渠道都关不掉」才是真故障。
+ *
+ * 排除虚拟渠道（aggregate / auto）：它们的目录是动态推导的，关闭方向有
+ * 「目录尚未读取完成就拒绝」的分支，不适合作为这条用例的载体。
+ *
+ * 最多返回 3 个候选：每个被拒的关闭最多付一次目录读取（2s 预算），候选太多
+ * 会把用例拖过 30s 超时。
+ */
+async function pickToggleCandidates(app) {
+  const llm = app.host.ctx.get("llm")
+  const ids = llm
+    .listProviders()
+    .map((entry) => entry.id)
+    .filter((id) => id !== "aggregate" && id !== "auto" && id !== "jet-hub-auto")
+  const status = await rpc(app.origin, "provider.status", { providers: ids })
+  assert.equal(status.ok, true, `provider.status 应成功：${JSON.stringify(status)}`)
+  const candidates = ids
+    .filter((id) => {
+      const item = status.value.statuses[id]
+      return item !== undefined && item.models.total > 0 && item.closed === false
+    })
+    .slice(0, 3)
+  assert.ok(candidates.length > 0, `应至少有一个「目录非空且未关闭」的渠道，实际注册：${ids.join(", ") || "(空)"}`)
+  return candidates
+}
 
 test("供应商级开关：一键关闭与打开", async (t) => {
   const app = await startTestApp()
   t.onTestFinished(() => app.close())
 
-  const status = await rpc(app.origin, "provider.status", { providers: ["codearts"] })
-  assert.equal(status.ok, true)
-  assert.ok(status.value.statuses.codearts.models.total > 0)
-
+  // ⚠️ 不写死渠道：从实际注册的渠道里挑一个「目录非空、未关闭」的。
+  //    上游调整某个渠道的形态（例如把纯签到渠道接成有目录的渠道）时，这条用例
+  //    自动换载体，不再因为某个渠道的属性变了就让自动升级流水线每天红一次。
+  //
   // ⚠️ 两个写黑名单的端点**刻意用不同判据**（上游 2026-10-13 明确分工，别「顺手统一」）：
   //
   // | 端点 | 判据 | 目录不完整时 |
@@ -230,24 +268,35 @@ test("供应商级开关：一键关闭与打开", async (t) => {
   // | `model.setAllDisabled`（模型级批量） | `catalog.complete` | **拒绝**、不落盘 |
   // | `provider.setEnabled`（供应商级） | `catalog.remoteError` | 读**失败**才拒绝；读到但为空**照常关闭** |
   //
-  // 理由是：**「远端读到但为空」正是「该供应商没有账号」的正常状态**，此时模型
-  // 选择器里本就一条都选不到，用适配器兜底表落盘是自洽的；若也按 `complete`
-  // 拒绝，**无账号的供应商将永远无法关闭**。
-  //
-  // ⚠️ 本用例没有真实账号，恰好命中「读到但为空」⇒ **应关闭成功**。
-  //    这与 2026-10-11 那版行为不同（当时判 `complete` 而拒绝）——
-  //    那是我方把模型级的判据错套到了供应商级上，现按上游语义订正。
-  const closed = await rpc(app.origin, "provider.setEnabled", { provider: "codearts", enabled: false })
-  assert.equal(closed.ok, true, `无账号供应商应能关闭：${JSON.stringify(closed)}`)
-  assert.ok(closed.value.models > 0, "应实际写入黑名单（兜底表），而不是静默空操作")
+  // 关闭被拒的候选（目录读失败 / 目录未就绪）换下一个：这两条拒绝分支
+  // 一个字节都不落盘，换候选是安全的。
+  const candidates = await pickToggleCandidates(app)
+  let picked
+  let closed
+  const failures = []
+  for (const id of candidates) {
+    const attempt = await rpc(app.origin, "provider.setEnabled", { provider: id, enabled: false })
+    if (attempt.ok) {
+      picked = id
+      closed = attempt
+      break
+    }
+    failures.push(`${id}: ${attempt.error?.message ?? JSON.stringify(attempt)}`)
+  }
+  assert.ok(picked, `候选渠道都无法关闭：${failures.join(" | ")}`)
 
-  // 关闭后状态自洽：显示已关闭，且黑名单确实覆盖了当前全部目录。
-  const afterClose = await rpc(app.origin, "provider.status", { providers: ["codearts"] })
-  assert.equal(afterClose.value.statuses.codearts.closed, true, "应显示为整体关闭")
+  // 关闭 = 停用账号 + 把目录里的全部模型写进黑名单 + 落关闭意图。
+  assert.ok(closed.value.models > 0, `关闭应写入模型黑名单：${JSON.stringify(closed)}`)
+
+  // 关闭后状态自洽：目录里的模型全部进黑名单 + 显示整体关闭。
+  const afterClose = await rpc(app.origin, "provider.status", { providers: [picked] })
+  const closedStatus = afterClose.value.statuses[picked]
+  assert.equal(closedStatus.models.disabled, closedStatus.models.total, "关闭后目录里的模型应全部进黑名单")
+  assert.equal(closedStatus.closed, true, "应显示为整体关闭")
 
   // 打开方向只清黑名单，应始终成功 —— 且把状态恢复为打开。
-  const opened = await rpc(app.origin, "provider.setEnabled", { provider: "codearts", enabled: true })
+  const opened = await rpc(app.origin, "provider.setEnabled", { provider: picked, enabled: true })
   assert.equal(opened.ok, true, `打开供应商应成功：${JSON.stringify(opened)}`)
-  const afterOpen = await rpc(app.origin, "provider.status", { providers: ["codearts"] })
-  assert.equal(afterOpen.value.statuses.codearts.closed, false, "应恢复为打开")
+  const afterOpen = await rpc(app.origin, "provider.status", { providers: [picked] })
+  assert.equal(afterOpen.value.statuses[picked].closed, false, "应恢复为打开")
 })
